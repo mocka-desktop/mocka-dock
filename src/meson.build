@@ -19,6 +19,7 @@ core_dep = declare_dependency(
 
 shared_module('mocka-dock-applet',
   'mocka-dock-applet.c',
+  'applet-preferences.c',
   'dock-button.c',
   'app-menu.c',
   'thumbnails.c',

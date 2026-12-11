@@ -18,6 +18,7 @@ G_DECLARE_FINAL_TYPE (MockaThumbnails, mocka_thumbnails, MOCKA, THUMBNAILS, GObj
 MockaThumbnails *mocka_thumbnails_new (GtkWidget *dock);
 
 void mocka_thumbnails_set_side (MockaThumbnails *self, GtkPositionType side);
+void mocka_thumbnails_set_smooth_transitions (MockaThumbnails *self, gboolean enabled);
 void mocka_thumbnails_enter (MockaThumbnails *self, MockaDockButton *button);
 void mocka_thumbnails_leave (MockaThumbnails *self);
 void mocka_thumbnails_cancel (MockaThumbnails *self);
