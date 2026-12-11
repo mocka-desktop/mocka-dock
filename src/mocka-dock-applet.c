@@ -721,8 +721,11 @@ apply_arrows_update (gpointer user_data)
   if (overflow && self->arrows_grace_id != 0 && !gtk_widget_get_visible (self->arrow_start))
     return G_SOURCE_REMOVE;
 
-  if (!overflow)
-    g_clear_handle_id (&self->arrows_grace_id, g_source_remove);
+  /*
+   * No overflow does not cancel the grace: the adjustment may still hold the
+   * range from before the new content was allocated. The timer expires by
+   * itself, and update_size_hints() drops it when arrows are needed at once.
+   */
 
   gtk_widget_set_visible (self->arrow_start, overflow);
   gtk_widget_set_visible (self->arrow_end, overflow);
@@ -870,15 +873,22 @@ update_size_hints (MockaDockApplet *self)
 
   if (expanded)
     wanted = MAX (wanted, screen_length);
-  else if (wanted > 0 && !gtk_widget_get_visible (self->arrow_start)
-           && (gdouble)wanted > along (self, gtk_widget_get_allocated_width (self->outer),
-                                       gtk_widget_get_allocated_height (self->outer))
-                                    + 0.5
-           && (screen_length <= 0 || wanted <= screen_length))
+
+  /*
+   * A growth that fits the monitor gets a grace period for the panel to grow.
+   * Any other request needs the arrows at once, so a pending grace is dropped.
+   */
+  if (!expanded && wanted > 0 && !gtk_widget_get_visible (self->arrow_start)
+      && (gdouble)wanted > along (self, gtk_widget_get_allocated_width (self->outer),
+                                  gtk_widget_get_allocated_height (self->outer))
+                               + 0.5
+      && (screen_length <= 0 || wanted <= screen_length))
     {
       g_clear_handle_id (&self->arrows_grace_id, g_source_remove);
       self->arrows_grace_id = g_timeout_add (ARROWS_GRACE_MS, on_arrows_grace_timeout, self);
     }
+  else
+    g_clear_handle_id (&self->arrows_grace_id, g_source_remove);
 
   /* The panel keeps a pointer to the hints, not a copy. */
   self->size_hints[0] = MAX (wanted, 1);
