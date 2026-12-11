@@ -12,6 +12,12 @@
     <value nick="none" value="2"/>
   </enum>
 
+  <enum id="org.mocka_desktop.Dock.LaunchAnimation">
+    <value nick="pulse" value="0"/>
+    <value nick="bounce" value="1"/>
+    <value nick="none" value="2"/>
+  </enum>
+
   <!-- Shared by all docks and other Mocka components (SPEC section 16). -->
   <schema id="org.mocka_desktop.Dock" path="/org/mocka-desktop/dock/">
     <key name="pinned-apps" type="as">
@@ -54,6 +60,27 @@
       <default>false</default>
       <summary>Show the menu button</summary>
       <description>Show the Mocka Menu button at the start of the dock.</description>
+    </key>
+    <key name="hover-zoom" type="b">
+      <default>false</default>
+      <summary>Smooth zoom on hover</summary>
+      <description>Scale icons smoothly within the panel when the pointer moves over them.</description>
+    </key>
+    <key name="hover-zoom-scale" type="d">
+      <range min="1.05" max="1.60"/>
+      <default>1.28</default>
+      <summary>Hover zoom amount</summary>
+      <description>Magnification factor when hovering an icon (1.05 to 1.60).</description>
+    </key>
+    <key name="launch-animation" enum="org.mocka_desktop.Dock.LaunchAnimation">
+      <default>'pulse'</default>
+      <summary>Launch animation</summary>
+      <description>Animation shown while an application starts: pulse, bounce, or none.</description>
+    </key>
+    <key name="smooth-transitions" type="b">
+      <default>false</default>
+      <summary>Smooth fade transitions</summary>
+      <description>Fade button highlights and window thumbnail popups smoothly.</description>
     </key>
   </schema>
 

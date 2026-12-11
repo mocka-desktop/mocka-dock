@@ -18,6 +18,7 @@
 #include <libwnck/libwnck.h>
 
 #include "app-index.h"
+#include "applet-preferences.h"
 #include "desktop-import.h"
 #include "dock-button.h"
 #include "dock-model.h"
@@ -53,6 +54,14 @@ struct _MockaDockApplet
 
   GSettings *settings;        /* per dock (SPEC section 16) */
   GSettings *shared_settings; /* shared by all docks: pinned-apps */
+  GtkWidget *prefs_dialog;
+  MockaIndicatorStyle indicator_style;
+  gboolean indicator_per_window;
+  gint icon_spacing;
+  gboolean hover_zoom;
+  gdouble hover_zoom_scale;
+  MockaLaunchAnimation launch_animation;
+  gboolean smooth_transitions;
   WnckHandle *wnck;
   MockaAppIndex *index;
   MockaDockModel *model;
@@ -631,6 +640,22 @@ on_launch_state_changed (MockaWindowTracker *tracker, const gchar *desktop_id, g
     }
 }
 
+static void
+apply_button_settings (GtkWidget *widget, gpointer user_data)
+{
+  MockaDockApplet *self = MOCKA_DOCK_APPLET (user_data);
+  MockaDockButton *button = MOCKA_DOCK_BUTTON (widget);
+
+  mocka_dock_button_set_size (button, self->size);
+  mocka_dock_button_set_popup_side (button, self->popup_side);
+  mocka_dock_button_set_indicator_style (button, self->indicator_style);
+  mocka_dock_button_set_indicator_per_window (button, self->indicator_per_window);
+  mocka_dock_button_set_hover_zoom (button, self->hover_zoom);
+  mocka_dock_button_set_hover_zoom_scale (button, self->hover_zoom_scale);
+  mocka_dock_button_set_launch_animation (button, self->launch_animation);
+  mocka_dock_button_set_smooth_transitions (button, self->smooth_transitions);
+}
+
 /* Keeps the buttons in the same order as the apps in the model. */
 /* NOLINTBEGIN(bugprone-easily-swappable-parameters) the signal fixes this signature */
 static void
@@ -651,8 +676,7 @@ on_items_changed (GListModel *list, guint position, guint removed, guint added, 
       g_autoptr (MockaDockApp) app = g_list_model_get_item (list, position + i);
       GtkWidget *button = mocka_dock_button_new (app);
 
-      mocka_dock_button_set_size (MOCKA_DOCK_BUTTON (button), self->size);
-      mocka_dock_button_set_popup_side (MOCKA_DOCK_BUTTON (button), self->popup_side);
+      apply_button_settings (button, self);
       /* The tracker adds the open windows while it is being created. */
       if (self->tracker != NULL)
         mocka_dock_button_set_launching (MOCKA_DOCK_BUTTON (button), mocka_window_tracker_is_launching (
@@ -708,7 +732,7 @@ scroll_by_button (MockaDockApplet *self, gint direction)
 {
   GtkAdjustment *adjustment = get_adjustment (self);
   gdouble value = gtk_adjustment_get_value (adjustment);
-  gdouble step = MAX (self->size, 1);
+  gdouble step = MAX (self->size + self->icon_spacing, 1);
 
   if (direction > 0)
     value = (floor (value / step + 0.01) + 1) * step;
@@ -788,13 +812,14 @@ static void
 update_size_hints (MockaDockApplet *self)
 {
   g_autoptr (GList) buttons = gtk_container_get_children (GTK_CONTAINER (self->box));
+  guint n_buttons = g_list_length (buttons);
   gint size = MAX (self->size, 1);
 
   /*
    * Buttons are squares of the panel's size. Worked out rather than asked
    * of GTK, which gives no size for widgets that are not shown yet.
    */
-  gint wanted = (gint)g_list_length (buttons) * size;
+  gint wanted = n_buttons > 0 ? (gint)n_buttons * size + (gint)(n_buttons - 1U) * MAX (self->icon_spacing, 0) : 0;
   gint least = size + 2 * ARROW_LENGTH;
 
   if (self->toplevel_settings != NULL && g_settings_get_boolean (self->toplevel_settings, "expand"))
@@ -883,6 +908,48 @@ update_pinned (MockaDockApplet *self)
   mocka_dock_model_set_pinned (self->model, entries);
 }
 
+static void
+sync_settings (MockaDockApplet *self)
+{
+  self->indicator_style = (MockaIndicatorStyle)g_settings_get_enum (self->settings, "indicator-style");
+  self->indicator_per_window = g_settings_get_boolean (self->settings, "indicator-per-window");
+  self->icon_spacing = g_settings_get_int (self->settings, "icon-spacing");
+  self->hover_zoom = g_settings_get_boolean (self->settings, "hover-zoom");
+  self->hover_zoom_scale = g_settings_get_double (self->settings, "hover-zoom-scale");
+  self->launch_animation = (MockaLaunchAnimation)g_settings_get_enum (self->settings, "launch-animation");
+  self->smooth_transitions = g_settings_get_boolean (self->settings, "smooth-transitions");
+
+  gtk_box_set_spacing (GTK_BOX (self->box), self->icon_spacing);
+  mocka_thumbnails_set_smooth_transitions (self->thumbnails, self->smooth_transitions);
+  gtk_container_foreach (GTK_CONTAINER (self->box), apply_button_settings, self);
+  update_size_hints (self);
+  gtk_widget_queue_resize (self->box);
+  gtk_widget_queue_draw (GTK_WIDGET (self));
+}
+
+static void
+on_settings_changed (GSettings *settings, const gchar *key, gpointer user_data)
+{
+  sync_settings (MOCKA_DOCK_APPLET (user_data));
+}
+
+/* Preferences, from the dock menu (SPEC section 9.3). */
+static void
+on_preferences (GtkAction *action, gpointer user_data)
+{
+  MockaDockApplet *self = MOCKA_DOCK_APPLET (user_data);
+
+  if (self->prefs_dialog != NULL)
+    {
+      gtk_window_present (GTK_WINDOW (self->prefs_dialog));
+      return;
+    }
+
+  self->prefs_dialog = mocka_applet_preferences_new (self->settings);
+  g_object_add_weak_pointer (G_OBJECT (self->prefs_dialog), (gpointer *)&self->prefs_dialog);
+  gtk_window_present (GTK_WINDOW (self->prefs_dialog));
+}
+
 /* About, from the dock menu (SPEC section 9.3). */
 static void
 on_about (GtkAction *action, gpointer user_data)
@@ -898,17 +965,18 @@ on_about (GtkAction *action, gpointer user_data)
 /*
  * Dock menu (SPEC section 9.3): the panel's applet menu, shown on Ctrl +
  * right click anywhere on the dock and right click on empty space, with
- * the dock's items above the panel's own. Preferences is added once its
- * window exists (M7).
+ * the dock's items above the panel's own.
  */
 static void
 setup_dock_menu (MockaDockApplet *self)
 {
-  static const gchar menu_xml[] = "<menuitem name=\"About\" action=\"About\" />";
+  static const gchar menu_xml[] = "<menuitem name=\"Preferences\" action=\"Preferences\" />"
+                                  "<menuitem name=\"About\" action=\"About\" />";
   GtkActionGroup *group;
 
   G_GNUC_BEGIN_IGNORE_DEPRECATIONS
   static const GtkActionEntry entries[] = {
+    { "Preferences", "preferences-system", N_ ("_Preferences"), NULL, NULL, G_CALLBACK (on_preferences) },
     { "About", "help-about", N_ ("_About"), NULL, NULL, G_CALLBACK (on_about) },
   };
 
@@ -926,6 +994,8 @@ mocka_dock_applet_dispose (GObject *object)
 {
   MockaDockApplet *self = MOCKA_DOCK_APPLET (object);
 
+  if (self->prefs_dialog != NULL)
+    gtk_widget_destroy (self->prefs_dialog);
   close_undo_popup (self);
   g_clear_object (&self->thumbnails);
   g_clear_object (&self->toplevel_settings);
@@ -1019,6 +1089,8 @@ mocka_dock_applet_setup (MockaDockApplet *self)
 
   self->settings = mate_panel_applet_settings_new (applet, (gchar *)"org.mocka_desktop.Dock.Instance");
   g_settings_bind (self->settings, "show-all-workspaces", self->tracker, "show-all-workspaces", G_SETTINGS_BIND_GET);
+  g_signal_connect (self->settings, "changed", G_CALLBACK (on_settings_changed), self);
+  sync_settings (self);
 
   self->shared_settings = g_settings_new ("org.mocka_desktop.Dock");
   g_signal_connect_swapped (self->shared_settings, "changed::pinned-apps", G_CALLBACK (update_pinned), self);

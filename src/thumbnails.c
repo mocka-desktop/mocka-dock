@@ -33,6 +33,8 @@
 /* Fixed delays, in milliseconds (SPEC section 8). */
 #define SHOW_DELAY 400
 #define HIDE_DELAY 300
+/* Smooth fade-in duration for thumbnails, in microseconds. */
+#define FADE_DURATION 140000
 
 /* Size of a window's preview, shrunk when many windows must fit. */
 #define PREVIEW_WIDTH MOCKA_THUMBNAIL_WIDTH
@@ -72,6 +74,9 @@ struct _MockaThumbnails
   MockaDockApp *app;       /* the app whose windows are shown */
   guint show_id;
   guint hide_id;
+  gboolean smooth_transitions;
+  guint fade_tick_id;
+  gint64 fade_start;
 
   /* Live updates while the popup shows. */
   gboolean has_damage;
@@ -91,6 +96,96 @@ get_xdisplay (MockaThumbnails *self)
 
 static GdkFilterReturn on_x_event (GdkXEvent *gdk_xevent, GdkEvent *event, gpointer user_data);
 static void set_preview (GtkWidget *preview, WnckWindow *window);
+static gboolean on_popup_enter (GtkWidget *widget, GdkEventCrossing *event, gpointer user_data);
+static gboolean on_popup_leave (GtkWidget *widget, GdkEventCrossing *event, gpointer user_data);
+
+static gboolean
+pointer_inside_popup (MockaThumbnails *self)
+{
+  GdkWindow *win;
+  GdkDisplay *display;
+  GdkSeat *seat;
+  GdkDevice *pointer;
+  gint px, py;
+  gint wx, wy, ww, wh;
+
+  if (self->popup == NULL || !gtk_widget_get_visible (self->popup) || !gtk_widget_get_mapped (self->popup))
+    return FALSE;
+
+  win = gtk_widget_get_window (self->popup);
+  if (win == NULL)
+    return FALSE;
+
+  display = gtk_widget_get_display (self->popup);
+  seat = display != NULL ? gdk_display_get_default_seat (display) : NULL;
+  pointer = seat != NULL ? gdk_seat_get_pointer (seat) : NULL;
+  if (pointer == NULL)
+    return FALSE;
+
+  gdk_device_get_position (pointer, NULL, &px, &py);
+  gdk_window_get_origin (win, &wx, &wy);
+  ww = gtk_widget_get_allocated_width (self->popup);
+  wh = gtk_widget_get_allocated_height (self->popup);
+
+  return px >= wx && px < wx + ww && py >= wy && py < wy + wh;
+}
+
+static gboolean
+pointer_inside_button (MockaDockButton *button)
+{
+  GdkDisplay *display;
+  GdkSeat *seat;
+  GdkDevice *pointer;
+  GdkRectangle rect;
+  gint px, py;
+
+  if (button == NULL || !mocka_dock_button_get_screen_rect (button, &rect))
+    return FALSE;
+
+  display = gtk_widget_get_display (GTK_WIDGET (button));
+  seat = display != NULL ? gdk_display_get_default_seat (display) : NULL;
+  pointer = seat != NULL ? gdk_seat_get_pointer (seat) : NULL;
+  if (pointer == NULL)
+    return FALSE;
+
+  gdk_device_get_position (pointer, NULL, &px, &py);
+  return px >= rect.x && px < rect.x + rect.width && py >= rect.y && py < rect.y + rect.height;
+}
+
+static void
+stop_fade (MockaThumbnails *self)
+{
+  if (self->fade_tick_id != 0 && self->popup != NULL)
+    {
+      gtk_widget_remove_tick_callback (self->popup, self->fade_tick_id);
+      self->fade_tick_id = 0;
+    }
+  self->fade_start = 0;
+}
+
+static gboolean
+on_fade_tick (GtkWidget *widget, GdkFrameClock *clock, gpointer user_data)
+{
+  MockaThumbnails *self = MOCKA_THUMBNAILS (user_data);
+  gint64 now = gdk_frame_clock_get_frame_time (clock);
+  gdouble progress;
+
+  if (self->fade_start == 0)
+    self->fade_start = now;
+
+  progress = (gdouble)(now - self->fade_start) / FADE_DURATION;
+  if (progress >= 1.0)
+    {
+      gtk_widget_set_opacity (widget, 1.0);
+      self->fade_tick_id = 0;
+      self->fade_start = 0;
+      return G_SOURCE_REMOVE;
+    }
+
+  /* Smooth ease-out curve. */
+  gtk_widget_set_opacity (widget, 1.0 - (1.0 - progress) * (1.0 - progress));
+  return G_SOURCE_CONTINUE;
+}
 
 /* Stops all reports: the popup hides, or its tiles are made again. */
 static void
@@ -245,8 +340,10 @@ mocka_thumbnails_hide (MockaThumbnails *self)
   g_return_if_fail (MOCKA_IS_THUMBNAILS (self));
 
   cancel_timers (self);
+  stop_fade (self);
   clear_watches (self);
   gtk_widget_hide (self->popup);
+  gtk_widget_set_opacity (self->popup, 1.0);
   set_app (self, NULL);
   set_button (self, NULL);
 }
@@ -406,8 +503,12 @@ tile_new (MockaThumbnails *self, WnckWindow *window, gint width, gint height)
 
   g_signal_connect (tile, "enter-notify-event", G_CALLBACK (on_tile_enter), close);
   g_signal_connect (tile, "leave-notify-event", G_CALLBACK (on_tile_leave), close);
+  g_signal_connect (tile, "enter-notify-event", G_CALLBACK (on_popup_enter), self);
+  g_signal_connect (tile, "leave-notify-event", G_CALLBACK (on_popup_leave), self);
   g_signal_connect (close, "enter-notify-event", G_CALLBACK (on_tile_enter), close);
   g_signal_connect (close, "leave-notify-event", G_CALLBACK (on_tile_leave), close);
+  g_signal_connect (close, "enter-notify-event", G_CALLBACK (on_popup_enter), self);
+  g_signal_connect (close, "leave-notify-event", G_CALLBACK (on_popup_leave), self);
 
   g_signal_connect_object (window, "name-changed", G_CALLBACK (on_window_name_changed), label, 0);
   g_signal_connect_object (window, "name-changed", G_CALLBACK (on_window_name_changed_tooltip), tile, 0);
@@ -589,6 +690,8 @@ apply_panel_colors (MockaThumbnails *self)
 static void
 show_for (MockaThumbnails *self, MockaDockButton *button)
 {
+  gboolean was_showing = is_showing (self);
+
   cancel_timers (self);
 
   if (mocka_dock_app_get_windows (mocka_dock_button_get_app (button))->len == 0)
@@ -603,7 +706,27 @@ show_for (MockaThumbnails *self, MockaDockButton *button)
   rebuild (self);
 
   if (self->app != NULL)
-    gtk_widget_show (self->popup);
+    {
+      GdkWindow *win;
+
+      if (!was_showing && self->smooth_transitions)
+        {
+          stop_fade (self);
+          gtk_widget_set_opacity (self->popup, 0.0);
+          gtk_widget_show (self->popup);
+          self->fade_tick_id = gtk_widget_add_tick_callback (self->popup, on_fade_tick, self, NULL);
+        }
+      else
+        {
+          stop_fade (self);
+          gtk_widget_set_opacity (self->popup, 1.0);
+          gtk_widget_show (self->popup);
+        }
+
+      win = gtk_widget_get_window (self->popup);
+      if (win != NULL)
+        gdk_window_raise (win);
+    }
 }
 
 static gboolean
@@ -624,6 +747,9 @@ on_hide_timeout (gpointer user_data)
   MockaThumbnails *self = MOCKA_THUMBNAILS (user_data);
 
   self->hide_id = 0;
+  if (pointer_inside_popup (self) || pointer_inside_button (self->button))
+    return G_SOURCE_REMOVE;
+
   mocka_thumbnails_hide (self);
 
   return G_SOURCE_REMOVE;
@@ -702,6 +828,20 @@ mocka_thumbnails_set_side (MockaThumbnails *self, GtkPositionType side)
   mocka_thumbnails_hide (self);
 }
 
+void
+mocka_thumbnails_set_smooth_transitions (MockaThumbnails *self, gboolean enabled)
+{
+  g_return_if_fail (MOCKA_IS_THUMBNAILS (self));
+
+  self->smooth_transitions = enabled;
+  if (!enabled)
+    {
+      stop_fade (self);
+      if (self->popup != NULL)
+        gtk_widget_set_opacity (self->popup, 1.0);
+    }
+}
+
 static gboolean
 on_popup_enter (GtkWidget *widget, GdkEventCrossing *event, gpointer user_data)
 {
@@ -712,8 +852,10 @@ on_popup_enter (GtkWidget *widget, GdkEventCrossing *event, gpointer user_data)
 static gboolean
 on_popup_leave (GtkWidget *widget, GdkEventCrossing *event, gpointer user_data)
 {
-  if (event->detail != GDK_NOTIFY_INFERIOR)
-    start_hide (MOCKA_THUMBNAILS (user_data));
+  MockaThumbnails *self = MOCKA_THUMBNAILS (user_data);
+
+  if (event->detail != GDK_NOTIFY_INFERIOR && !pointer_inside_popup (self))
+    start_hide (self);
   return FALSE;
 }
 
@@ -723,6 +865,7 @@ mocka_thumbnails_dispose (GObject *object)
   MockaThumbnails *self = MOCKA_THUMBNAILS (object);
 
   cancel_timers (self);
+  stop_fade (self);
   if (self->popup != NULL)
     clear_watches (self);
   set_app (self, NULL);

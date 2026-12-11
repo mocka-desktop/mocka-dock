@@ -33,10 +33,25 @@ struct _MockaDockButton
   GtkGesture *middle_click;
   gint size;
   GtkPositionType popup_side; /* side of the button that faces the screen */
-  WnckWindow *icon_window;    /* fallback apps: window whose icon is shown */
-  GdkRectangle geometry;      /* last icon geometry set, in screen pixels */
-  guint pulse_id;             /* tick callback while the app is starting */
-  gint64 pulse_start;         /* frame time the pulse started, in µs */
+  MockaIndicatorStyle indicator_style;
+  gboolean indicator_per_window;
+  gboolean hover_zoom;
+  gdouble hover_zoom_scale;
+  MockaLaunchAnimation launch_animation;
+  gboolean smooth_transitions;
+
+  WnckWindow *icon_window; /* fallback apps: window whose icon is shown */
+  GdkRectangle geometry;   /* last icon geometry set, in screen pixels */
+  gboolean launching;
+  gboolean hovered;
+  guint pulse_id;          /* tick callback while the app is starting */
+  gint64 pulse_start;      /* frame time the launch animation started, in µs */
+  gdouble bounce_offset;   /* normalized jump [0..1] during bounce launch */
+  guint anim_tick_id;      /* tick callback for hover-zoom / smooth fades */
+  gint64 anim_last_time;   /* previous frame time, in µs */
+  gdouble current_scale;   /* rendered icon scale (0.78..1.0) */
+  gdouble hover_alpha;     /* smooth hover pill opacity (0..1) */
+  gdouble active_alpha;    /* smooth active highlight opacity (0..1) */
 };
 
 enum
@@ -156,10 +171,16 @@ on_size_allocate (GtkWidget *widget, GtkAllocation *allocation, gpointer user_da
   update_icon_geometry (MOCKA_DOCK_BUTTON (widget), FALSE);
 }
 
+static gdouble target_scale (MockaDockButton *self);
+
 static void
 on_map (GtkWidget *widget, gpointer user_data)
 {
-  update_icon_geometry (MOCKA_DOCK_BUTTON (widget), TRUE);
+  MockaDockButton *self = MOCKA_DOCK_BUTTON (widget);
+
+  update_icon_geometry (self, TRUE);
+  self->current_scale = target_scale (self);
+  gtk_widget_queue_draw (widget);
 }
 
 static void
@@ -193,6 +214,11 @@ mocka_dock_button_set_size (MockaDockButton *self, gint size)
   gtk_widget_set_size_request (GTK_WIDGET (self), size, size);
   gtk_image_set_pixel_size (GTK_IMAGE (self->image), icon_size_for (size));
   update_fallback_icon (self);
+  if (self->hover_zoom)
+    {
+      self->current_scale = target_scale (self);
+      gtk_widget_queue_draw (GTK_WIDGET (self));
+    }
 }
 
 /* The theme's highlight color (SPEC section 12). */
@@ -220,80 +246,321 @@ is_active_app (MockaDockButton *self)
   return FALSE;
 }
 
-/*
- * Running indicator: a bar on the edge of the button nearest the screen
- * edge, which is the side opposite to where popups open.
- */
-static void
-draw_bar (MockaDockButton *self, cairo_t *cr, const GdkRGBA *color)
-{
-  gint width = gtk_widget_get_allocated_width (GTK_WIDGET (self));
-  gint height = gtk_widget_get_allocated_height (GTK_WIDGET (self));
-  gint thickness = MAX (2, MIN (width, height) / 16);
-  gint length;
-  gint start; /* whole pixels, so the bar stays sharp */
+/* Pulse period, in microseconds: about once a second (SPEC section 7). */
+#define PULSE_PERIOD 1000000
+/* Elastic bounce period, in microseconds, for macOS-style launch bounce. */
+#define BOUNCE_PERIOD 750000
+/* Default hover magnification factor when hover-zoom is enabled. */
+#define DEFAULT_HOVER_ZOOM_SCALE 1.28
+/* Exponential smoothing speed (higher = snappier). */
+#define ANIM_SPEED 18.0
 
-  switch (self->popup_side)
+static gdouble
+max_hover_scale (MockaDockButton *self)
+{
+  gint icon_px = icon_size_for (self->size);
+
+  if (self->size <= 0 || icon_px <= 0)
+    return 1.0;
+
+  /* Fill nearly the full button height (leaving 2px margin) without clipping. */
+  return CLAMP ((gdouble)(self->size - 2) / (gdouble)icon_px, 1.0, 1.20);
+}
+
+static gdouble
+target_scale (MockaDockButton *self)
+{
+  gdouble zoom;
+  gdouble max_scale;
+
+  if (!self->hover_zoom)
+    return 1.0;
+
+  max_scale = max_hover_scale (self);
+  if (self->hovered)
+    return max_scale;
+
+  zoom = CLAMP (self->hover_zoom_scale, 1.05, 1.60);
+  return max_scale / zoom;
+}
+
+static gboolean
+on_anim_tick (GtkWidget *widget, GdkFrameClock *clock, gpointer user_data)
+{
+  MockaDockButton *self = MOCKA_DOCK_BUTTON (widget);
+  gint64 now = gdk_frame_clock_get_frame_time (clock);
+  gdouble dt = self->anim_last_time != 0 ? (gdouble)(now - self->anim_last_time) / 1000000.0 : 0.016;
+  gdouble alpha;
+  gdouble want_scale = target_scale (self);
+  gdouble want_hover = (self->smooth_transitions && self->hovered) ? 1.0 : 0.0;
+  gdouble want_active = (self->smooth_transitions && is_active_app (self)) ? 1.0 : 0.0;
+  gboolean done = TRUE;
+
+  self->anim_last_time = now;
+  dt = CLAMP (dt, 0.001, 0.05);
+  alpha = 1.0 - exp (-ANIM_SPEED * dt);
+
+  if (fabs (self->current_scale - want_scale) > 0.002)
     {
-    case GTK_POS_BOTTOM:
-      length = width * 3 / 5;
-      start = (width - length) / 2;
-      cairo_rectangle (cr, start, 0, length, thickness);
-      break;
-    case GTK_POS_LEFT:
-      length = height * 3 / 5;
-      start = (height - length) / 2;
-      cairo_rectangle (cr, width - thickness, start, thickness, length);
-      break;
-    case GTK_POS_RIGHT:
-      length = height * 3 / 5;
-      start = (height - length) / 2;
-      cairo_rectangle (cr, 0, start, thickness, length);
-      break;
-    case GTK_POS_TOP:
-    default:
-      length = width * 3 / 5;
-      start = (width - length) / 2;
-      cairo_rectangle (cr, start, height - thickness, length, thickness);
-      break;
+      self->current_scale += (want_scale - self->current_scale) * alpha;
+      done = FALSE;
+    }
+  else
+    {
+      self->current_scale = want_scale;
     }
 
-  gdk_cairo_set_source_rgba (cr, color);
+  if (fabs (self->hover_alpha - want_hover) > 0.004)
+    {
+      self->hover_alpha += (want_hover - self->hover_alpha) * alpha;
+      done = FALSE;
+    }
+  else
+    {
+      self->hover_alpha = want_hover;
+    }
+
+  if (fabs (self->active_alpha - want_active) > 0.004)
+    {
+      self->active_alpha += (want_active - self->active_alpha) * alpha;
+      done = FALSE;
+    }
+  else
+    {
+      self->active_alpha = want_active;
+    }
+
+  gtk_widget_queue_draw (widget);
+
+  if (done)
+    {
+      self->anim_tick_id = 0;
+      self->anim_last_time = 0;
+      return G_SOURCE_REMOVE;
+    }
+
+  return G_SOURCE_CONTINUE;
+}
+
+static void
+ensure_anim_tick (MockaDockButton *self)
+{
+  if (self->anim_tick_id == 0)
+    {
+      self->anim_last_time = 0;
+      self->anim_tick_id = gtk_widget_add_tick_callback (GTK_WIDGET (self), on_anim_tick, NULL, NULL);
+    }
+}
+
+static void
+draw_rounded_fill (cairo_t *cr, gdouble x, gdouble y, gdouble w, gdouble h, gdouble radius)
+{
+  gdouble r = MIN (radius, MIN (w, h) / 2.0);
+
+  cairo_new_sub_path (cr);
+  cairo_arc (cr, x + w - r, y + r, r, -G_PI_2, 0.0);
+  cairo_arc (cr, x + w - r, y + h - r, r, 0.0, G_PI_2);
+  cairo_arc (cr, x + r, y + h - r, r, G_PI_2, G_PI);
+  cairo_arc (cr, x + r, y + r, r, G_PI, 3.0 * G_PI_2);
+  cairo_close_path (cr);
   cairo_fill (cr);
 }
 
 /*
+ * Running indicator: bars or dots on the edge of the button nearest the screen
+ * edge, which is the side opposite to where popups open (SPEC section 12).
+ */
+static void
+draw_indicators (MockaDockButton *self, cairo_t *cr, const GdkRGBA *color, guint window_count)
+{
+  gint width = gtk_widget_get_allocated_width (GTK_WIDGET (self));
+  gint height = gtk_widget_get_allocated_height (GTK_WIDGET (self));
+  guint marks = self->indicator_per_window ? MIN (window_count, 4U) : 1U;
+  gboolean horizontal = self->popup_side == GTK_POS_TOP || self->popup_side == GTK_POS_BOTTOM;
+  gint span = horizontal ? width : height;
+  guint i;
+
+  if (self->indicator_style == MOCKA_INDICATOR_NONE || window_count == 0)
+    return;
+
+  gdk_cairo_set_source_rgba (cr, color);
+
+  if (self->indicator_style == MOCKA_INDICATOR_DOTS)
+    {
+      gdouble radius = MAX (2.0, MIN (width, height) / 18.0);
+      gdouble diameter = radius * 2.0;
+      gdouble gap = MAX (3.0, radius * 1.5);
+      gdouble total = (gdouble)marks * diameter + (gdouble)(marks - 1U) * gap;
+      gdouble start = ((gdouble)span - total) / 2.0 + radius;
+      gdouble edge_offset = radius + 2.0;
+
+      for (i = 0; i < marks; i++)
+        {
+          gdouble pos = start + (gdouble)i * (diameter + gap);
+          gdouble cx = 0.0;
+          gdouble cy = 0.0;
+
+          switch (self->popup_side)
+            {
+            case GTK_POS_BOTTOM:
+              cx = pos;
+              cy = edge_offset;
+              break;
+            case GTK_POS_LEFT:
+              cx = (gdouble)width - edge_offset;
+              cy = pos;
+              break;
+            case GTK_POS_RIGHT:
+              cx = edge_offset;
+              cy = pos;
+              break;
+            case GTK_POS_TOP:
+            default:
+              cx = pos;
+              cy = (gdouble)height - edge_offset;
+              break;
+            }
+
+          cairo_arc (cr, cx, cy, radius, 0, 2.0 * G_PI);
+          cairo_fill (cr);
+        }
+      return;
+    }
+
+  /* Bar style (single bar or up to four segmented bars). */
+  {
+    gint thickness = MAX (2, MIN (width, height) / 16);
+    gint total_length = span * 3 / 5;
+    gint gap = marks > 1 ? 3 : 0;
+    gint seg_length = MAX ((total_length - (gint)(marks - 1U) * gap) / (gint)marks, 3);
+    gint actual_total = seg_length * (gint)marks + gap * (gint)(marks - 1U);
+    gint start = (span - actual_total) / 2;
+
+    for (i = 0; i < marks; i++)
+      {
+        gint pos = start + (gint)i * (seg_length + gap);
+
+        switch (self->popup_side)
+          {
+          case GTK_POS_BOTTOM:
+            cairo_rectangle (cr, pos, 0, seg_length, thickness);
+            break;
+          case GTK_POS_LEFT:
+            cairo_rectangle (cr, width - thickness, pos, thickness, seg_length);
+            break;
+          case GTK_POS_RIGHT:
+            cairo_rectangle (cr, 0, pos, thickness, seg_length);
+            break;
+          case GTK_POS_TOP:
+          default:
+            cairo_rectangle (cr, pos, height - thickness, seg_length, thickness);
+            break;
+          }
+      }
+
+    cairo_fill (cr);
+  }
+}
+
+/*
  * The focused app's button gets a light fill of the highlight color behind
- * its icon; running apps get the bar on top.
+ * its icon; optional hover-zoom and bounce transform the icon smoothly;
+ * running apps get indicator marks on the edge.
  */
 static gboolean
 mocka_dock_button_draw (GtkWidget *widget, cairo_t *cr)
 {
   MockaDockButton *self = MOCKA_DOCK_BUTTON (widget);
   GdkRGBA color;
+  gint width = gtk_widget_get_allocated_width (widget);
+  gint height = gtk_widget_get_allocated_height (widget);
+  gboolean active = is_active_app (self);
+  gdouble active_amount;
+  guint n_windows;
 
   get_highlight_color (widget, &color);
 
-  if (is_active_app (self))
+  if (self->smooth_transitions)
+    {
+      gdouble want_active = active ? 1.0 : 0.0;
+
+      if (fabs (self->active_alpha - want_active) > 0.004)
+        ensure_anim_tick (self);
+      active_amount = self->active_alpha;
+    }
+  else
+    {
+      active_amount = active ? 1.0 : 0.0;
+    }
+
+  if (active_amount > 0.004)
     {
       cairo_save (cr);
-      cairo_set_source_rgba (cr, color.red, color.green, color.blue, color.alpha * 0.3);
-      cairo_paint (cr);
+      cairo_set_source_rgba (cr, color.red, color.green, color.blue, color.alpha * 0.3 * active_amount);
+      if (self->smooth_transitions)
+        draw_rounded_fill (cr, 2.0, 2.0, MAX ((gdouble)width - 4.0, 0.0), MAX ((gdouble)height - 4.0, 0.0), 6.0);
+      else
+        cairo_paint (cr);
       cairo_restore (cr);
     }
 
-  GTK_WIDGET_CLASS (mocka_dock_button_parent_class)->draw (widget, cr);
+  if (self->smooth_transitions && self->hover_alpha > 0.004)
+    {
+      cairo_save (cr);
+      cairo_set_source_rgba (cr, color.red, color.green, color.blue, color.alpha * 0.16 * self->hover_alpha);
+      draw_rounded_fill (cr, 2.0, 2.0, MAX ((gdouble)width - 4.0, 0.0), MAX ((gdouble)height - 4.0, 0.0), 6.0);
+      cairo_restore (cr);
+    }
 
-  if (mocka_dock_app_get_windows (self->app)->len > 0)
-    draw_bar (self, cr, &color);
+  {
+    gboolean transform = fabs (self->current_scale - 1.0) > 0.002 || self->bounce_offset > 0.002;
+
+    if (transform)
+      {
+        gdouble cx = (gdouble)width / 2.0;
+        gdouble cy = (gdouble)height / 2.0;
+        gdouble jump = self->bounce_offset * ((gdouble)MIN (width, height) * 0.18);
+        gdouble dx = 0.0;
+        gdouble dy = 0.0;
+
+        switch (self->popup_side)
+          {
+          case GTK_POS_BOTTOM:
+            dy = jump;
+            break;
+          case GTK_POS_LEFT:
+            dx = -jump;
+            break;
+          case GTK_POS_RIGHT:
+            dx = jump;
+            break;
+          case GTK_POS_TOP:
+          default:
+            dy = -jump;
+            break;
+          }
+
+        cairo_save (cr);
+        cairo_translate (cr, cx + dx, cy + dy);
+        cairo_scale (cr, self->current_scale, self->current_scale);
+        cairo_translate (cr, -cx, -cy);
+        GTK_WIDGET_CLASS (mocka_dock_button_parent_class)->draw (widget, cr);
+        cairo_restore (cr);
+      }
+    else
+      {
+        GTK_WIDGET_CLASS (mocka_dock_button_parent_class)->draw (widget, cr);
+      }
+  }
+
+  n_windows = mocka_dock_app_get_windows (self->app)->len;
+  if (n_windows > 0)
+    draw_indicators (self, cr, &color, n_windows);
 
   return FALSE;
 }
 
-/* Pulse period, in microseconds: about once a second (SPEC section 7). */
-#define PULSE_PERIOD 1000000
-
-/* The icon fades between full and faint once per period. */
+/* The icon pulses or bounces while the app starts (SPEC section 7). */
 static gboolean
 on_pulse_tick (GtkWidget *widget, GdkFrameClock *clock, gpointer user_data)
 {
@@ -304,14 +571,45 @@ on_pulse_tick (GtkWidget *widget, GdkFrameClock *clock, gpointer user_data)
   if (self->pulse_start == 0)
     self->pulse_start = now;
 
-  phase = (gdouble)((now - self->pulse_start) % PULSE_PERIOD) / PULSE_PERIOD;
-  gtk_widget_set_opacity (self->image, 0.65 + 0.35 * cos (2 * G_PI * phase));
+  if (self->launch_animation == MOCKA_LAUNCH_BOUNCE)
+    {
+      phase = (gdouble)((now - self->pulse_start) % BOUNCE_PERIOD) / BOUNCE_PERIOD;
+      self->bounce_offset = sin (G_PI * phase);
+      gtk_widget_set_opacity (self->image, 1.0);
+      gtk_widget_queue_draw (widget);
+    }
+  else
+    {
+      phase = (gdouble)((now - self->pulse_start) % PULSE_PERIOD) / PULSE_PERIOD;
+      self->bounce_offset = 0.0;
+      gtk_widget_set_opacity (self->image, 0.65 + 0.35 * cos (2 * G_PI * phase));
+    }
 
   return G_SOURCE_CONTINUE;
 }
 
+static void
+sync_launch_tick (MockaDockButton *self)
+{
+  gboolean should_run = self->launching && self->launch_animation != MOCKA_LAUNCH_NONE;
+
+  if (should_run && self->pulse_id == 0)
+    {
+      self->pulse_start = 0;
+      self->pulse_id = gtk_widget_add_tick_callback (GTK_WIDGET (self), on_pulse_tick, NULL, NULL);
+    }
+  else if (!should_run && self->pulse_id != 0)
+    {
+      gtk_widget_remove_tick_callback (GTK_WIDGET (self), self->pulse_id);
+      self->pulse_id = 0;
+      self->bounce_offset = 0.0;
+      gtk_widget_set_opacity (self->image, 1.0);
+      gtk_widget_queue_draw (GTK_WIDGET (self));
+    }
+}
+
 /*
- * Pulses the icon while the app is starting (SPEC section 7). The
+ * Animates the icon while the app is starting (SPEC section 7). The
  * animation runs only then, so the dock stays idle otherwise.
  */
 void
@@ -319,20 +617,8 @@ mocka_dock_button_set_launching (MockaDockButton *self, gboolean launching)
 {
   g_return_if_fail (MOCKA_IS_DOCK_BUTTON (self));
 
-  if (launching == (self->pulse_id != 0))
-    return;
-
-  if (launching)
-    {
-      self->pulse_start = 0;
-      self->pulse_id = gtk_widget_add_tick_callback (GTK_WIDGET (self), on_pulse_tick, NULL, NULL);
-    }
-  else
-    {
-      gtk_widget_remove_tick_callback (GTK_WIDGET (self), self->pulse_id);
-      self->pulse_id = 0;
-      gtk_widget_set_opacity (self->image, 1.0);
-    }
+  self->launching = launching;
+  sync_launch_tick (self);
 }
 
 /* Sets where popups open: the side of the button facing away from the panel. */
@@ -343,6 +629,105 @@ mocka_dock_button_set_popup_side (MockaDockButton *self, GtkPositionType side)
 
   self->popup_side = side;
   gtk_widget_queue_draw (GTK_WIDGET (self));
+}
+
+void
+mocka_dock_button_set_indicator_style (MockaDockButton *self, MockaIndicatorStyle style)
+{
+  g_return_if_fail (MOCKA_IS_DOCK_BUTTON (self));
+
+  if (self->indicator_style == style)
+    return;
+
+  self->indicator_style = style;
+  gtk_widget_queue_draw (GTK_WIDGET (self));
+}
+
+void
+mocka_dock_button_set_indicator_per_window (MockaDockButton *self, gboolean per_window)
+{
+  g_return_if_fail (MOCKA_IS_DOCK_BUTTON (self));
+
+  if (self->indicator_per_window == per_window)
+    return;
+
+  self->indicator_per_window = per_window;
+  gtk_widget_queue_draw (GTK_WIDGET (self));
+}
+
+void
+mocka_dock_button_set_hover_zoom (MockaDockButton *self, gboolean enabled)
+{
+  g_return_if_fail (MOCKA_IS_DOCK_BUTTON (self));
+
+  if (self->hover_zoom == enabled)
+    return;
+
+  self->hover_zoom = enabled;
+  if (gtk_widget_get_mapped (GTK_WIDGET (self)))
+    ensure_anim_tick (self);
+  else
+    self->current_scale = target_scale (self);
+  gtk_widget_queue_draw (GTK_WIDGET (self));
+}
+
+void
+mocka_dock_button_set_hover_zoom_scale (MockaDockButton *self, gdouble scale)
+{
+  gdouble clamped = CLAMP (scale, 1.05, 1.60);
+
+  g_return_if_fail (MOCKA_IS_DOCK_BUTTON (self));
+
+  if (fabs (self->hover_zoom_scale - clamped) < 0.001)
+    return;
+
+  self->hover_zoom_scale = clamped;
+  if (self->hover_zoom)
+    {
+      if (gtk_widget_get_mapped (GTK_WIDGET (self)))
+        ensure_anim_tick (self);
+      else
+        self->current_scale = target_scale (self);
+      gtk_widget_queue_draw (GTK_WIDGET (self));
+    }
+}
+
+void
+mocka_dock_button_set_launch_animation (MockaDockButton *self, MockaLaunchAnimation animation)
+{
+  g_return_if_fail (MOCKA_IS_DOCK_BUTTON (self));
+
+  if (self->launch_animation == animation)
+    return;
+
+  self->launch_animation = animation;
+  self->bounce_offset = 0.0;
+  gtk_widget_set_opacity (self->image, 1.0);
+  sync_launch_tick (self);
+  gtk_widget_queue_draw (GTK_WIDGET (self));
+}
+
+void
+mocka_dock_button_set_smooth_transitions (MockaDockButton *self, gboolean enabled)
+{
+  g_return_if_fail (MOCKA_IS_DOCK_BUTTON (self));
+
+  if (self->smooth_transitions == enabled)
+    return;
+
+  self->smooth_transitions = enabled;
+  if (!enabled)
+    {
+      self->hover_alpha = 0.0;
+      self->active_alpha = 0.0;
+      gtk_widget_queue_draw (GTK_WIDGET (self));
+    }
+  else
+    {
+      self->active_alpha = is_active_app (self) ? 1.0 : 0.0;
+      if (self->hovered)
+        ensure_anim_tick (self);
+    }
 }
 
 /* Brings a window forward, switching to its workspace first if needed. */
@@ -595,10 +980,43 @@ mocka_dock_button_scale_changed (GObject *object, GParamSpec *pspec, gpointer us
   update_fallback_icon (MOCKA_DOCK_BUTTON (object));
 }
 
+static gboolean
+on_button_enter (GtkWidget *widget, GdkEventCrossing *event, gpointer user_data)
+{
+  MockaDockButton *self = MOCKA_DOCK_BUTTON (widget);
+
+  self->hovered = TRUE;
+  if (self->hover_zoom || self->smooth_transitions)
+    ensure_anim_tick (self);
+  return FALSE;
+}
+
+static gboolean
+on_button_leave (GtkWidget *widget, GdkEventCrossing *event, gpointer user_data)
+{
+  MockaDockButton *self = MOCKA_DOCK_BUTTON (widget);
+
+  self->hovered = FALSE;
+  if (self->hover_zoom || self->smooth_transitions)
+    ensure_anim_tick (self);
+  return FALSE;
+}
+
 static void
 mocka_dock_button_dispose (GObject *object)
 {
   MockaDockButton *self = MOCKA_DOCK_BUTTON (object);
+
+  if (self->pulse_id != 0)
+    {
+      gtk_widget_remove_tick_callback (GTK_WIDGET (self), self->pulse_id);
+      self->pulse_id = 0;
+    }
+  if (self->anim_tick_id != 0)
+    {
+      gtk_widget_remove_tick_callback (GTK_WIDGET (self), self->anim_tick_id);
+      self->anim_tick_id = 0;
+    }
 
   set_icon_window (self, NULL);
   g_clear_object (&self->middle_click);
@@ -634,6 +1052,9 @@ mocka_dock_button_class_init (MockaDockButtonClass *klass)
 static void
 mocka_dock_button_init (MockaDockButton *self)
 {
+  self->hover_zoom_scale = DEFAULT_HOVER_ZOOM_SCALE;
+  self->current_scale = 1.0;
+
   gtk_button_set_relief (GTK_BUTTON (self), GTK_RELIEF_NONE);
   gtk_widget_set_can_focus (GTK_WIDGET (self), FALSE);
   gtk_style_context_add_class (gtk_widget_get_style_context (GTK_WIDGET (self)), "mocka-dock-button");
@@ -649,6 +1070,8 @@ mocka_dock_button_init (MockaDockButton *self)
   g_signal_connect_after (self, "size-allocate", G_CALLBACK (on_size_allocate), NULL);
   g_signal_connect_after (self, "map", G_CALLBACK (on_map), NULL);
   g_signal_connect (self, "button-press-event", G_CALLBACK (on_button_press), NULL);
+  g_signal_connect (self, "enter-notify-event", G_CALLBACK (on_button_enter), NULL);
+  g_signal_connect (self, "leave-notify-event", G_CALLBACK (on_button_leave), NULL);
 }
 
 static const GtkTargetEntry drag_targets[] = {
