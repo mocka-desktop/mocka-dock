@@ -45,6 +45,8 @@ struct _MockaDockApplet
   GtkWidget *box;      /* the app buttons */
   GtkWidget *arrow_start;
   GtkWidget *arrow_end;
+  guint arrows_update_id;       /* idle source updating overflow arrows after layout */
+  guint arrows_grace_id;        /* brief wait for mate-panel to grow after size hints */
   gint size_hints[2];           /* kept: the panel reads them later */
   GSettings *object_settings;   /* the panel's settings for the dock */
   GSettings *toplevel_settings; /* the panel's own settings */
@@ -674,32 +676,102 @@ on_items_changed (GListModel *list, guint position, guint removed, guint added, 
   update_size_hints (self);
 }
 
-/*
- * Overflow arrows (SPEC section 3): shown only while the buttons do not
- * fit, each disabled once the buttons are scrolled to its end.
- */
+/* Wait for mate-panel to apply a larger size hint before showing arrows. */
+#define ARROWS_GRACE_MS 150
+
 static void
-update_arrows (MockaDockApplet *self)
+update_arrow_sensitivity (MockaDockApplet *self)
 {
   GtkAdjustment *adjustment = get_adjustment (self);
   gdouble lower = gtk_adjustment_get_lower (adjustment);
   gdouble upper = gtk_adjustment_get_upper (adjustment);
   gdouble page = gtk_adjustment_get_page_size (adjustment);
   gdouble value = gtk_adjustment_get_value (adjustment);
-  gboolean shown = gtk_widget_get_visible (self->arrow_start);
-  gdouble room = page;
 
-  /* The arrows take room of their own, which the buttons get back without them. */
-  if (shown)
-    room += along (self, gtk_widget_get_allocated_width (self->arrow_start),
-                   gtk_widget_get_allocated_height (self->arrow_start))
-            + along (self, gtk_widget_get_allocated_width (self->arrow_end),
-                     gtk_widget_get_allocated_height (self->arrow_end));
-
-  gtk_widget_set_visible (self->arrow_start, upper - lower > room + 0.5);
-  gtk_widget_set_visible (self->arrow_end, upper - lower > room + 0.5);
   gtk_widget_set_sensitive (self->arrow_start, value > lower + 0.5);
   gtk_widget_set_sensitive (self->arrow_end, value < upper - page - 0.5);
+}
+
+/*
+ * Overflow arrows (SPEC section 3): shown only while the buttons do not
+ * fit in the full dock length, each disabled once scrolled to its end.
+ * Runs on idle so widget visibility is never toggled mid-allocation and
+ * measures self->outer directly instead of summing arrow allocations
+ * (arrow_end is allocated after scroller).
+ */
+static gboolean
+apply_arrows_update (gpointer user_data)
+{
+  MockaDockApplet *self = MOCKA_DOCK_APPLET (user_data);
+  GtkAdjustment *adjustment = get_adjustment (self);
+  gdouble lower = gtk_adjustment_get_lower (adjustment);
+  gdouble upper = gtk_adjustment_get_upper (adjustment);
+  gdouble value = gtk_adjustment_get_value (adjustment);
+  gdouble room = along (self, gtk_widget_get_allocated_width (self->outer),
+                        gtk_widget_get_allocated_height (self->outer));
+  gboolean overflow;
+
+  self->arrows_update_id = 0;
+
+  if (!gtk_widget_get_mapped (self->outer) || room <= 1.0)
+    return G_SOURCE_REMOVE;
+
+  overflow = upper - lower > room + 0.5;
+
+  if (overflow && self->arrows_grace_id != 0 && !gtk_widget_get_visible (self->arrow_start))
+    return G_SOURCE_REMOVE;
+
+  /*
+   * No overflow does not cancel the grace: the adjustment may still hold the
+   * range from before the new content was allocated. The timer expires by
+   * itself, and update_size_hints() drops it when arrows are needed at once.
+   */
+
+  gtk_widget_set_visible (self->arrow_start, overflow);
+  gtk_widget_set_visible (self->arrow_end, overflow);
+  if (!overflow && value > lower + 0.5)
+    gtk_adjustment_set_value (adjustment, lower);
+  update_arrow_sensitivity (self);
+
+  return G_SOURCE_REMOVE;
+}
+
+static void
+schedule_arrows_update (MockaDockApplet *self)
+{
+  if (self->arrows_update_id == 0)
+    self->arrows_update_id = g_idle_add (apply_arrows_update, self);
+}
+
+static gboolean
+on_arrows_grace_timeout (gpointer user_data)
+{
+  MockaDockApplet *self = MOCKA_DOCK_APPLET (user_data);
+
+  self->arrows_grace_id = 0;
+  schedule_arrows_update (self);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+on_adjustment_changed (GtkAdjustment *adjustment, gpointer user_data)
+{
+  MockaDockApplet *self = MOCKA_DOCK_APPLET (user_data);
+
+  update_arrow_sensitivity (self);
+  schedule_arrows_update (self);
+}
+
+static void
+on_adjustment_value_changed (GtkAdjustment *adjustment, gpointer user_data)
+{
+  update_arrow_sensitivity (MOCKA_DOCK_APPLET (user_data));
+}
+
+static void
+on_outer_size_allocate (GtkWidget *widget, GtkAllocation *allocation, gpointer user_data)
+{
+  schedule_arrows_update (MOCKA_DOCK_APPLET (user_data));
 }
 
 /* Each click scrolls by one button, to the next button boundary. */
@@ -796,14 +868,33 @@ update_size_hints (MockaDockApplet *self)
    */
   gint wanted = (gint)g_list_length (buttons) * size;
   gint least = size + 2 * ARROW_LENGTH;
+  gboolean expanded = self->toplevel_settings != NULL && g_settings_get_boolean (self->toplevel_settings, "expand");
+  gint screen_length = monitor_length (self);
 
-  if (self->toplevel_settings != NULL && g_settings_get_boolean (self->toplevel_settings, "expand"))
-    wanted = MAX (wanted, monitor_length (self));
+  if (expanded)
+    wanted = MAX (wanted, screen_length);
+
+  /*
+   * A growth that fits the monitor gets a grace period for the panel to grow.
+   * Any other request needs the arrows at once, so a pending grace is dropped.
+   */
+  if (!expanded && wanted > 0 && !gtk_widget_get_visible (self->arrow_start)
+      && (gdouble)wanted > along (self, gtk_widget_get_allocated_width (self->outer),
+                                  gtk_widget_get_allocated_height (self->outer))
+                               + 0.5
+      && (screen_length <= 0 || wanted <= screen_length))
+    {
+      g_clear_handle_id (&self->arrows_grace_id, g_source_remove);
+      self->arrows_grace_id = g_timeout_add (ARROWS_GRACE_MS, on_arrows_grace_timeout, self);
+    }
+  else
+    g_clear_handle_id (&self->arrows_grace_id, g_source_remove);
 
   /* The panel keeps a pointer to the hints, not a copy. */
   self->size_hints[0] = MAX (wanted, 1);
   self->size_hints[1] = MIN (least, self->size_hints[0]);
   mate_panel_applet_set_size_hints (MATE_PANEL_APPLET (self), self->size_hints, G_N_ELEMENTS (self->size_hints), 0);
+  schedule_arrows_update (self);
 }
 
 /*
@@ -849,13 +940,13 @@ load_style (void)
 {
   g_autoptr (GtkCssProvider) provider = gtk_css_provider_new ();
 
-  /* Let the square size set the button size, not the theme's padding. */
+  /* Let the square size set the button size, not the theme's padding or border. */
   gtk_css_provider_load_from_data (provider,
-                                   ".mocka-dock-button { padding: 0; min-width: 0; min-height: 0; }"
+                                   ".mocka-dock-button { padding: 0; border: 0; margin: 0; min-width: 0; min-height: 0; }"
                                    ".mocka-dock-arrow { padding: 0 2px; min-width: 0; min-height: 0; }"
                                    /* The panel draws the background behind the scrolled buttons. */
                                    ".mocka-dock-scroller, .mocka-dock-scroller viewport"
-                                   " { background: none; border: none; box-shadow: none; }",
+                                   " { background: none; border: none; box-shadow: none; padding: 0; margin: 0; }",
                                    -1, NULL);
   gtk_style_context_add_provider_for_screen (gdk_screen_get_default (), GTK_STYLE_PROVIDER (provider),
                                              GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
@@ -926,6 +1017,8 @@ mocka_dock_applet_dispose (GObject *object)
 {
   MockaDockApplet *self = MOCKA_DOCK_APPLET (object);
 
+  g_clear_handle_id (&self->arrows_update_id, g_source_remove);
+  g_clear_handle_id (&self->arrows_grace_id, g_source_remove);
   close_undo_popup (self);
   g_clear_object (&self->thumbnails);
   g_clear_object (&self->toplevel_settings);
@@ -987,14 +1080,15 @@ mocka_dock_applet_init (MockaDockApplet *self)
   self->thumbnails = mocka_thumbnails_new (GTK_WIDGET (self));
   gtk_viewport_set_shadow_type (GTK_VIEWPORT (gtk_bin_get_child (GTK_BIN (self->scroller))), GTK_SHADOW_NONE);
 
-  g_signal_connect_swapped (gtk_scrolled_window_get_hadjustment (GTK_SCROLLED_WINDOW (self->scroller)), "changed",
-                            G_CALLBACK (update_arrows), self);
-  g_signal_connect_swapped (gtk_scrolled_window_get_hadjustment (GTK_SCROLLED_WINDOW (self->scroller)), "value-changed",
-                            G_CALLBACK (update_arrows), self);
-  g_signal_connect_swapped (gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (self->scroller)), "changed",
-                            G_CALLBACK (update_arrows), self);
-  g_signal_connect_swapped (gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (self->scroller)), "value-changed",
-                            G_CALLBACK (update_arrows), self);
+  g_signal_connect_after (self->outer, "size-allocate", G_CALLBACK (on_outer_size_allocate), self);
+  g_signal_connect (gtk_scrolled_window_get_hadjustment (GTK_SCROLLED_WINDOW (self->scroller)), "changed",
+                    G_CALLBACK (on_adjustment_changed), self);
+  g_signal_connect (gtk_scrolled_window_get_hadjustment (GTK_SCROLLED_WINDOW (self->scroller)), "value-changed",
+                    G_CALLBACK (on_adjustment_value_changed), self);
+  g_signal_connect (gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (self->scroller)), "changed",
+                    G_CALLBACK (on_adjustment_changed), self);
+  g_signal_connect (gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (self->scroller)), "value-changed",
+                    G_CALLBACK (on_adjustment_value_changed), self);
 }
 
 static void
